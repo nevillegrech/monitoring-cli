@@ -19,6 +19,7 @@ alloy-primitives = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 ctrlc = { version = "3", features = ["termination"] }
+oauth2 = { version = "5", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

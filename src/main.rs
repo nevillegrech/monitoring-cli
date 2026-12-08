@@ -538,7 +538,7 @@ fn login(cli: &Cli, profile: Profile, interrupted: &AtomicBool) -> Res<()> {
     let http = api::http_client();
     let mut profile = profile;
     let flow = auth::start_device_flow(&http, &profile)?;
-    println!("\nOpen this URL to authenticate:\n  {}\n\nWaiting for authentication...", flow.verification_uri_complete);
+    println!("\nOpen this URL to authenticate:\n  {}\n\nWaiting for authentication...", flow.verification_uri_complete());
     let refresh_token = auth::poll_token(&http, &profile, &flow, interrupted)?;
     let kind = auth::token_type(&refresh_token);
     if kind.as_deref() != Some("Offline") {

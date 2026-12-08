@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use reqwest::blocking::Client;
+use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
+use reqwest::blocking::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -24,14 +25,19 @@ pub struct Tokens {
     pub expires_in: u64,
 }
 
-#[derive(Deserialize)]
 pub struct DeviceFlow {
-    pub verification_uri_complete: String,
-    pub device_code: String,
+    authorization: DeviceAuthorization,
+    code_verifier: PkceCodeVerifier,
+}
+
+#[derive(Deserialize)]
+struct DeviceAuthorization {
+    verification_uri_complete: String,
+    device_code: String,
     #[serde(default = "five")]
-    pub interval: u64,
+    interval: u64,
     #[serde(default = "six_hundred")]
-    pub expires_in: u64,
+    expires_in: u64,
 }
 
 fn five() -> u64 {
@@ -50,22 +56,51 @@ fn network(what: &str, e: reqwest::Error) -> Fail {
     Fail::Other(format!("network error {what}: {e}"))
 }
 
+fn device_authorization_request(http: &Client, profile: &Profile) -> (RequestBuilder, PkceCodeVerifier) {
+    let (challenge, code_verifier) = PkceCodeChallenge::new_random_sha256();
+    let request = http.post(endpoint(profile, "auth/device")).form(&[
+        ("client_id", profile.client_id.as_str()),
+        ("scope", SCOPE),
+        ("code_challenge_method", challenge.method().as_str()),
+        ("code_challenge", challenge.as_str()),
+    ]);
+    (request, code_verifier)
+}
+
 pub fn start_device_flow(http: &Client, profile: &Profile) -> Res<DeviceFlow> {
-    let response = http
-        .post(endpoint(profile, "auth/device"))
-        .form(&[("client_id", profile.client_id.as_str()), ("scope", SCOPE)])
-        .send()
-        .map_err(|e| network("starting the login", e))?;
+    let (request, code_verifier) = device_authorization_request(http, profile);
+    let response = request.send().map_err(|e| network("starting the login", e))?;
     if !response.status().is_success() {
-        return Err(Fail::Other(format!("the login server answered HTTP {}", response.status().as_u16())));
+        let message = format!("the login server answered HTTP {}", response.status().as_u16());
+        let data: Value = response.json().unwrap_or_default();
+        return Err(Fail::Other(match data["error_description"].as_str().or_else(|| data["error"].as_str()) {
+            Some(reason) => format!("{message}: {reason}"),
+            None => message,
+        }));
     }
-    response.json().map_err(|e| network("reading the login response", e))
+    let authorization = response.json().map_err(|e| network("reading the login response", e))?;
+    Ok(DeviceFlow { authorization, code_verifier })
+}
+
+impl DeviceFlow {
+    pub fn verification_uri_complete(&self) -> &str {
+        &self.authorization.verification_uri_complete
+    }
+
+    fn token_request(&self, http: &Client, profile: &Profile) -> RequestBuilder {
+        http.post(endpoint(profile, "token")).form(&[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", self.authorization.device_code.as_str()),
+            ("client_id", profile.client_id.as_str()),
+            ("code_verifier", self.code_verifier.secret()),
+        ])
+    }
 }
 
 /// Wait until the user has approved the login in the browser. Returns the refresh token.
 pub fn poll_token(http: &Client, profile: &Profile, flow: &DeviceFlow, interrupted: &AtomicBool) -> Res<String> {
-    let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
-    let mut interval = flow.interval.max(1);
+    let deadline = Instant::now() + Duration::from_secs(flow.authorization.expires_in);
+    let mut interval = flow.authorization.interval.max(1);
     while Instant::now() < deadline {
         let wake = Instant::now() + Duration::from_secs(interval);
         while Instant::now() < wake {
@@ -74,11 +109,7 @@ pub fn poll_token(http: &Client, profile: &Profile, flow: &DeviceFlow, interrupt
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let response = http
-            .post(endpoint(profile, "token"))
-            .form(&[("grant_type", DEVICE_GRANT), ("device_code", flow.device_code.as_str()), ("client_id", profile.client_id.as_str())])
-            .send()
-            .map_err(|e| network("during the login", e))?;
+        let response = flow.token_request(http, profile).send().map_err(|e| network("during the login", e))?;
         let ok = response.status().is_success();
         let data: Value = response.json().map_err(|e| network("reading the token response", e))?;
         if ok {
